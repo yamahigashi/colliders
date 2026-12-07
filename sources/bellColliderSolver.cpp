@@ -809,33 +809,96 @@ double liftSmoothstep(double x)
     return (t * t) * (3.0 - 2.0 * t);
 }
 
+double smoothPositive(double x, double eps)
+{
+    return x <= 0.0 ? 0.0 : x * liftSmoothstep(x / eps);
+}
+
+bool contactLineAlgebraic(const MMatrix &bellMatrix, const MMatrix &bellMatrixInverse, const Plane &bellPlane,
+                          const PreparedBellRing &ring, MPoint &collisionPointBell, MPoint &linePoint, MVector &top)
+{
+    const MMatrix &ringMatrixInverse = ring.inverse;
+    const MVector &ringDirection = ring.direction;
+    const MPoint &ring_translate = ring.translation;
+    const MVector &ringNormal = ring.normal;
+    const Plane &ringPlane = ring.plane;
+    const MVector bellAxis = maxis(bellMatrix, 1);
+    const MVector bellNormal = bellAxis.normal();
+    const MPoint ring_translate_proj = bellPlane.projectPoint(ring_translate);
+    const MVector ringDirection_proj = bellPlane.projectVector(ringDirection);
+    if (ringDirection_proj.length() <= 1e-3)
+        return false;
+    const MPointArray hitPoints = findSphereLineIntersection(
+        ring_translate_proj * bellMatrixInverse, ringDirection_proj * bellMatrixInverse, MPoint(0, 0, 0), 1.001);
+    if (hitPoints.length() == 0)
+        return false;
+    collisionPointBell = hitPoints[0] * bellMatrix + bellAxis;
+    const MVector up = -bellNormal;
+    top = up - ringNormal * (up * ringNormal);
+    if (top.length() <= 1e-6)
+    {
+        top = ringPlane.projectVector(ringDirection_proj);
+        if (top.length() <= 1e-6)
+            top = maxis(ring.inverse.inverse(), 0);
+    }
+    top.normalize();
+    const double localLength = (top * ringMatrixInverse).length();
+    linePoint = ring_translate + top * (localLength > 1e-5 ? 1.0 / localLength : 1.0);
+    return true;
+}
+
+bool collisionPointsTapered(const MMatrix &bellMatrix, const MMatrix &bellMatrixInverse, const Plane &bellPlane,
+                            const PreparedBellRing &ring, MPoint &collisionPointBell, MPoint &collisionPointRing,
+                            MPoint &linePoint, bool *extended)
+{
+    if (extended)
+        *extended = false;
+    MVector top;
+    if (!contactLineAlgebraic(bellMatrix, bellMatrixInverse, bellPlane, ring, collisionPointBell, linePoint, top))
+        return false;
+    const double radius = (collisionPointBell - ring.translation).length();
+    const double offset = (linePoint - ring.translation).length();
+    const double q = radius * radius - offset * offset;
+    const double delta = 0.25 * ring.distalWidth;
+    double along = 0.0;
+    if (q >= delta * delta || !(delta > 0.0))
+        along = q > 0.0 ? std::sqrt(q) : 0.0;
+    else if (q > 0.0)
+    {
+        const double t = q / (delta * delta);
+        along = delta * t * t * (2.5 - 1.5 * t);
+    }
+    collisionPointRing = linePoint + ring.direction.normal() * along;
+    if (extended)
+        *extended = q <= 0.0;
+    return true;
+}
+
+MPoint waistMeridianPoint(const MPoint &bellHit, const BellWaistFrame &frame)
+{
+    const MVector offset = bellHit - frame.origin;
+    const MVector uHoriz = offset - frame.dirY * (offset * frame.dirY);
+    const double cx = uHoriz * frame.x;
+    const double cz = uHoriz * frame.z;
+    const double denom =
+        std::hypot(cx / (std::max)(frame.radiusX, 1e-5), cz / (std::max)(frame.radiusZ, 1e-5));
+    return denom > 1e-6 ? frame.origin + frame.x * (cx / denom) + frame.z * (cz / denom)
+                        : frame.origin + frame.x * frame.radiusX;
+}
+
 struct LiftContact
 {
     bool found = false;
     bool extended = false;
-    MPoint bellHit, ringHit, linePoint;
+    MPoint bellHit, ringHit, linePoint, pivBase, piv;
     double collisionDelta = 0.0;
     double R = 0.0, rOffset = 0.0, r = 0.0, H = 0.0;
     double byHeight = 0.0, byMargin = 0.0, a = 0.0;
 };
 
-LiftContact liftContact(const MMatrix &bellMatrix, const MMatrix &bellInverse, const Plane &bellPlane,
-                        const MPointArray &baseRow, const PreparedBellRing &ring)
+void finishLiftContact(LiftContact &contact, const Plane &bellPlane, const MPointArray &baseRow,
+                       const PreparedBellRing &ring, bool pivotContact)
 {
-    LiftContact contact;
-    const MVector axis = maxis(bellMatrix, 1);
-    if (baseRow.length() == 0 || axis.length() <= 1e-5)
-        return contact;
-    contact.found = BellColliderSolver::collisionPoints(bellMatrix, bellInverse, bellPlane, ring, contact.bellHit,
-                                                        contact.ringHit, contact.linePoint, &contact.extended);
-    if (!contact.found)
-        return contact;
-    contact.collisionDelta =
-        (bellPlane.distance(contact.ringHit) - bellPlane.distance(contact.bellHit)) / axis.length();
-    if (!(contact.collisionDelta < 0.0))
-        return contact;
-    contact.R = (contact.bellHit - ring.translation).length();
-    contact.rOffset = (contact.linePoint - ring.translation).length();
     const MMatrix matrix = ring.inverse.inverse();
     const MVector A = maxis(matrix, 0), B = maxis(matrix, 2);
     contact.r = (std::max)(A.length(), B.length());
@@ -865,7 +928,7 @@ LiftContact liftContact(const MMatrix &bellMatrix, const MMatrix &bellInverse, c
         if (contribution > contact.byHeight)
             contact.byHeight = contribution;
     }
-    contact.byMargin = !contact.extended && contact.r > 1e-12
+    contact.byMargin = (pivotContact || !contact.extended) && contact.r > 1e-12
                            ? liftSmoothstep((contact.R - contact.rOffset) / (0.5 * contact.r))
                            : 0.0;
     double amplitude = (std::max)(contact.byHeight, contact.byMargin);
@@ -873,16 +936,88 @@ LiftContact liftContact(const MMatrix &bellMatrix, const MMatrix &bellInverse, c
     if (L > 1e-12)
         amplitude *= liftSmoothstep(projected.length() / (0.05 * L));
     contact.a = amplitude;
+}
+
+LiftContact liftContact(const MMatrix &bellMatrix, const MMatrix &bellInverse, const Plane &bellPlane,
+                        const MPointArray &baseRow, const PreparedBellRing &ring, bool taperedMode = false)
+{
+    LiftContact contact;
+    contact.pivBase = contact.piv = ring.translation;
+    const MVector axis = maxis(bellMatrix, 1);
+    if (baseRow.length() == 0 || axis.length() <= 1e-5)
+        return contact;
+    contact.found = taperedMode
+                        ? collisionPointsTapered(bellMatrix, bellInverse, bellPlane, ring, contact.bellHit,
+                                                 contact.ringHit, contact.linePoint, &contact.extended)
+                        : BellColliderSolver::collisionPoints(bellMatrix, bellInverse, bellPlane, ring, contact.bellHit,
+                                                              contact.ringHit, contact.linePoint, &contact.extended);
+    if (!contact.found)
+        return contact;
+    contact.collisionDelta =
+        (bellPlane.distance(contact.ringHit) - bellPlane.distance(contact.bellHit)) / axis.length();
+    if (!(contact.collisionDelta < 0.0))
+        return contact;
+    contact.R = (contact.bellHit - ring.translation).length();
+    contact.rOffset = (contact.linePoint - ring.translation).length();
+    finishLiftContact(contact, bellPlane, baseRow, ring, false);
+    return contact;
+}
+
+LiftContact liftContactHomotopy(const MMatrix &bellMatrix, const MMatrix &bellInverse, const Plane &bellPlane,
+                                const MPointArray &baseRow, const PreparedBellRing &ring, const BellRowInputs &inputs,
+                                size_t ringIndex)
+{
+    LiftContact contact;
+    contact.pivBase = contact.piv = ring.translation;
+    const MVector axis = maxis(bellMatrix, 1);
+    MVector top;
+    if (baseRow.length() == 0 || axis.length() <= 1e-5 ||
+        !contactLineAlgebraic(bellMatrix, bellInverse, bellPlane, ring, contact.bellHit, contact.linePoint, top) ||
+        (contact.bellHit - contact.linePoint) * top > 0.0)
+        return contact;
+
+    contact.found = true;
+    const MPoint wBase = waistMeridianPoint(contact.bellHit, inputs.waistFrame);
+    MPointArray one;
+    one.append(wBase);
+    if (inputs.taperedSegments && ringIndex < inputs.taperedSegmentCount)
+    {
+        static const std::vector<MVector> zeroDir(1, MVector(0.0, 0.0, 0.0));
+        relaxTaperedSegment(one, inputs.taperedSegments[ringIndex], 1.0, true, zeroDir, {}, true, 0.15);
+    }
+    const double denom = inputs.rowDistance + inputs.waistFrame.kneeDistance;
+    const double psi = denom > 1e-12 ? inputs.rowDistance / denom : 0.0;
+    contact.pivBase = wBase * (1.0 - psi) + ring.translation * psi;
+    contact.piv = one[0] * (1.0 - psi) + ring.translation * psi;
+    contact.R = (contact.bellHit - contact.pivBase).length();
+    const MVector qVec = contact.linePoint - contact.piv;
+    const double bPar = qVec * ring.normal;
+    const MVector qPerp = qVec - ring.normal * bPar;
+    contact.rOffset = qPerp.length();
+    const double qDisc = contact.R * contact.R - qPerp * qPerp;
+    const double delta = (std::max)(0.25 * ring.distalWidth, 1e-5);
+    const double t = qDisc / (delta * delta);
+    const double sqrtC1 = qDisc >= delta * delta ? std::sqrt(qDisc)
+                          : qDisc > 0.0          ? delta * t * t * (2.5 - 1.5 * t)
+                                                 : 0.0;
+    const double sAlong = smoothPositive(liftSmoothstep(t) * (-bPar + sqrtC1), delta);
+    contact.extended = qDisc <= 0.0;
+    contact.ringHit = contact.linePoint + ring.normal * sAlong;
+    contact.collisionDelta =
+        (bellPlane.distance(contact.ringHit) - bellPlane.distance(contact.bellHit)) / axis.length();
+    if (contact.collisionDelta < 0.0)
+        finishLiftContact(contact, bellPlane, baseRow, ring, true);
     return contact;
 }
 
 std::vector<unsigned int> rowContactSeeds(const BellRowInputs &inputs, const MPointArray &baseRow,
-                                          const BellRowTopology &topology, const PreparedBellRing &ring)
+                                          const BellRowTopology &topology, const PreparedBellRing &ring,
+                                          bool taperedMode = false)
 {
     const MMatrix inverse = inputs.bellMatrix.inverse();
     const MVector axis = maxis(inputs.bellMatrix, 1);
     const Plane plane(taxis(inputs.bellMatrix), axis.normal());
-    const LiftContact contact = liftContact(inputs.bellMatrix, inverse, plane, baseRow, ring);
+    const LiftContact contact = liftContact(inputs.bellMatrix, inverse, plane, baseRow, ring, taperedMode);
     if (!contact.found || !std::isfinite(contact.a) || !(contact.a > 0.0))
         return {};
     const MPoint ringProjection = plane.projectPoint(ring.translation) * inverse;
@@ -1003,6 +1138,7 @@ MStatus BellColliderSolver::deformPoints(const BellRowInputs &inputs, const MPoi
             if (seed >= baseRow.length())
                 return MS::kInvalidParameter;
     }
+    const bool useTapered = inputs.taperedSegments != nullptr && inputs.taperedSegmentCount == inputs.rings.size();
     const MMatrix bellMatrix = inputs.bellMatrix;
     const MMatrix bellMatrixInverse = bellMatrix.inverse();
     const MPoint bell_translate = taxis(bellMatrix);
@@ -1017,17 +1153,21 @@ MStatus BellColliderSolver::deformPoints(const BellRowInputs &inputs, const MPoi
         const auto &ring = inputs.rings[r];
         MPointArray points = baseRow;
         LiftContact contact;
-        if (bellAxis.length() > 1e-5 && !ringSeeds[r].empty())
-            contact = liftContact(bellMatrix, bellMatrixInverse, bellPlane, baseRow, ring);
+        if (bellAxis.length() > 1e-5 && !ringSeeds[r].empty() && (!useTapered || r < 2))
+            contact = useTapered ? liftContactHomotopy(bellMatrix, bellMatrixInverse, bellPlane, baseRow, ring, inputs, r)
+                                 : liftContact(bellMatrix, bellMatrixInverse, bellPlane, baseRow, ring);
         if (contact.found && std::isfinite(contact.a) && contact.a > 0.0)
         {
             const MPoint &ring_translate = ring.translation;
             const MPoint ring_translate_proj = bellPlane.projectPoint(ring_translate);
             const MVector ringDirection_proj = bellPlane.projectVector(ring.direction);
             MTransformationMatrix rotationMatrixFn;
-            rotationMatrixFn.setTranslation(ring_translate, MSpace::kWorld);
+            rotationMatrixFn.setTranslation(contact.pivBase, MSpace::kWorld);
             const MMatrix rotateMatrixInverse = rotationMatrixFn.asMatrixInverse();
-            const MQuaternion fullQuat(contact.bellHit - ring_translate, contact.ringHit - ring_translate);
+            if (useTapered)
+                rotationMatrixFn.setTranslation(contact.pivBase + (contact.piv - contact.pivBase) * contact.a,
+                                                MSpace::kWorld);
+            const MQuaternion fullQuat(contact.bellHit - contact.pivBase, contact.ringHit - contact.piv);
             const MQuaternion quat = contact.a >= 1.0
                                          ? fullQuat
                                          : slerp(MQuaternion::identity, fullQuat, contact.a);
@@ -1070,8 +1210,23 @@ MStatus BellColliderSolver::deformPoints(const BellRowInputs &inputs, const MPoi
                     points[i] = p * weight + points[i] * (1.0 - weight);
                 }
             }
-            relaxTowardRingBoundary(points, ring, inputs.collision, 0, static_cast<int>(points.length()),
-                                    inputs.capAtRingOrigin, rowDirections(points, baseRow), {});
+            if (useTapered)
+            {
+                if (inputs.liftCache)
+                    inputs.liftCache->recordLift(r, points, baseRow);
+                const std::vector<MVector> fallbackDirs =
+                    inputs.liftCache ? std::vector<MVector>{} : rowDirections(points, baseRow);
+                const auto &dirs = inputs.liftCache
+                                       ? inputs.liftCache->directions(baseRow, inputs.taperedSegments[r], r)
+                                       : fallbackDirs;
+                relaxTaperedSegment(points, inputs.taperedSegments[r], inputs.collision, inputs.capAtRingOrigin, dirs, {},
+                                    true, 0.15);
+            }
+            else
+            {
+                relaxTowardRingBoundary(points, ring, inputs.collision, 0, static_cast<int>(points.length()),
+                                        inputs.capAtRingOrigin, rowDirections(points, baseRow), {});
+            }
             if (partial)
             {
                 // A partially weighted component blends the relaxed result of
@@ -1080,9 +1235,13 @@ MStatus BellColliderSolver::deformPoints(const BellRowInputs &inputs, const MPoi
                 // inside the ring, where the relax pushes them out along a path
                 // unrelated to the weight.
                 MPointArray still = baseRow;
-                relaxTowardRingBoundary(still, ring, inputs.collision, 0, static_cast<int>(still.length()),
-                                        inputs.capAtRingOrigin,
-                                        std::vector<MVector>(still.length(), MVector(0, 0, 0)), {});
+                const std::vector<MVector> zeroDirs(still.length(), MVector(0, 0, 0));
+                if (useTapered)
+                    relaxTaperedSegment(still, inputs.taperedSegments[r], inputs.collision, inputs.capAtRingOrigin,
+                                        zeroDirs, {}, true, 0.15);
+                else
+                    relaxTowardRingBoundary(still, ring, inputs.collision, 0, static_cast<int>(still.length()),
+                                            inputs.capAtRingOrigin, zeroDirs, {});
                 for (unsigned int i = 0; i < points.length(); ++i)
                 {
                     const double componentWeight = componentWeights[topology.vertices[i].componentId];
@@ -1098,8 +1257,23 @@ MStatus BellColliderSolver::deformPoints(const BellRowInputs &inputs, const MPoi
             result.push_back(points);
             continue;
         }
-        relaxTowardRingBoundary(points, ring, inputs.collision, 0, static_cast<int>(points.length()),
-                                inputs.capAtRingOrigin, std::vector<MVector>(points.length(), MVector(0, 0, 0)), {});
+        if (useTapered)
+        {
+            if (inputs.liftCache)
+                inputs.liftCache->recordLift(r, points, baseRow);
+            const std::vector<MVector> zeroDirs =
+                inputs.liftCache ? std::vector<MVector>{} : std::vector<MVector>(points.length(), MVector(0, 0, 0));
+            const auto &dirs = inputs.liftCache
+                                   ? inputs.liftCache->directions(baseRow, inputs.taperedSegments[r], r)
+                                   : zeroDirs;
+            relaxTaperedSegment(points, inputs.taperedSegments[r], inputs.collision, inputs.capAtRingOrigin, dirs, {},
+                                true, 0.15);
+        }
+        else
+        {
+            relaxTowardRingBoundary(points, ring, inputs.collision, 0, static_cast<int>(points.length()),
+                                    inputs.capAtRingOrigin, std::vector<MVector>(points.length(), MVector(0, 0, 0)), {});
+        }
         result.push_back(points);
     }
     ringPoints.swap(result);
@@ -1189,6 +1363,49 @@ void BellColliderSolver::relaxRowFaded(MPointArray &points, const PreparedBellRi
     }
 }
 
+void BellColliderSolver::relaxRowTaperedFaded(MPointArray &points, const TaperedSegment &segment, double collision,
+                                              bool capAtRingOrigin, const BellRowTopology &topology,
+                                              const std::vector<double> &componentWeights,
+                                              const std::vector<MVector> &directions)
+{
+    bool partial = false;
+    for (double weight : componentWeights)
+        partial = partial || (weight > 0.0 && weight < 1.0);
+    if (!partial || topology.vertices.size() != points.length())
+    {
+        relaxTaperedSegment(points, segment, collision, capAtRingOrigin, directions, {}, true, 0.15);
+        return;
+    }
+    const auto weightAt = [&](unsigned int index) -> double {
+        const int component = topology.vertices[index].componentId;
+        return component >= 0 && static_cast<size_t>(component) < componentWeights.size() ? componentWeights[component]
+                                                                                            : 1.0;
+    };
+    std::vector<double> betaScales(points.length(), 1.0);
+    for (unsigned int i = 0; i < points.length(); ++i)
+    {
+        const double m = weightAt(i);
+        if (m > 0.0 && m < 1.0)
+            betaScales[i] = 1.0 - 4.0 * m * (1.0 - m);
+    }
+    MPointArray relaxed = points;
+    relaxTaperedSegment(relaxed, segment, collision, capAtRingOrigin, directions, betaScales, true, 0.15);
+    for (unsigned int i = 0; i < points.length(); ++i)
+    {
+        const double m = weightAt(i);
+        if (m <= 0.0 || m >= 1.0)
+        {
+            points[i] = relaxed[i];
+            continue;
+        }
+        const double f = 1.0 - 4.0 * m * (1.0 - m);
+        const MPoint &before = points[i];
+        const MPoint &after = relaxed[i];
+        points[i] = MPoint(before.x * (1.0 - f) + after.x * f, before.y * (1.0 - f) + after.y * f,
+                           before.z * (1.0 - f) + after.z * f, after.w);
+    }
+}
+
 MStatus BellColliderSolver::solveRow(const BellRowInputs &inputs, const MPointArray &baseRow,
                                      const BellRowTopology &topology, BellRowOutputs &outputs)
 {
@@ -1204,9 +1421,16 @@ MStatus BellColliderSolver::solveRow(const BellRowInputs &inputs, const MPointAr
         outputs = result;
         return MS::kSuccess;
     }
+    const bool useTapered = inputs.taperedSegments != nullptr && inputs.taperedSegmentCount == inputs.rings.size();
     std::vector<std::vector<unsigned int>> seeds;
-    for (const auto &ring : inputs.rings)
-        seeds.push_back(rowContactSeeds(inputs, baseRow, topology, ring));
+    seeds.reserve(inputs.rings.size());
+    for (size_t r = 0; r < inputs.rings.size(); ++r)
+    {
+        if (useTapered && r >= 2)
+            seeds.emplace_back();
+        else
+            seeds.push_back(rowContactSeeds(inputs, baseRow, topology, inputs.rings[r], useTapered));
+    }
     std::vector<MPointArray> ringPoints;
     std::vector<std::vector<double>> componentWeights;
     const MStatus status = deformPoints(inputs, baseRow, topology, seeds, ringPoints, &componentWeights);
@@ -1227,9 +1451,27 @@ MStatus BellColliderSolver::solveRow(const BellRowInputs &inputs, const MPointAr
     for (unsigned int i = 0; i < baseRow.length(); ++i)
         result.points[i] = baseRow[i] + displacements[i];
     if (gate)
-        for (size_t r = 0; r < inputs.rings.size(); ++r)
-            relaxRowFaded(result.points, inputs.rings[r], inputs.collision, inputs.capAtRingOrigin, topology,
-                          componentWeights[r], rowDirections(result.points, baseRow));
+    {
+        if (useTapered)
+        {
+            for (size_t r = 0; r < inputs.rings.size(); ++r)
+            {
+                const std::vector<MVector> fallbackDirs =
+                    inputs.liftCache ? std::vector<MVector>{} : rowDirections(result.points, baseRow);
+                const auto &dirs = inputs.liftCache
+                                       ? inputs.liftCache->directions(baseRow, inputs.taperedSegments[r], r)
+                                       : fallbackDirs;
+                relaxRowTaperedFaded(result.points, inputs.taperedSegments[r], inputs.collision, inputs.capAtRingOrigin,
+                                     topology, componentWeights[r], dirs);
+            }
+        }
+        else
+        {
+            for (size_t r = 0; r < inputs.rings.size(); ++r)
+                relaxRowFaded(result.points, inputs.rings[r], inputs.collision, inputs.capAtRingOrigin, topology,
+                              componentWeights[r], rowDirections(result.points, baseRow));
+        }
+    }
     result.componentWeights.swap(componentWeights);
     outputs = result;
     return MS::kSuccess;

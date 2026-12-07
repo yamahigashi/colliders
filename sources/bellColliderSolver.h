@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "skirtTaperedSegment.h"
 #include "utils.hpp"
 
 struct PreparedBellRing
@@ -107,6 +108,17 @@ class BellRowCorrespondence
     std::vector<Entry> entries;
 };
 
+struct BellWaistFrame
+{
+    MPoint origin;
+    MVector x;
+    MVector z;
+    MVector dirY;
+    double radiusX = 1.0;
+    double radiusZ = 1.0;
+    double kneeDistance = 0.0;
+};
+
 struct BellRowInputs
 {
     MMatrix bellMatrix;
@@ -122,6 +134,14 @@ struct BellRowInputs
     // keeps the full rotation up to the end).
     double contactBlendWidth = 0.0;
     int physicalLevel = 0;
+    // When taperedSegments is non-null with taperedSegmentCount == rings.size(),
+    // row solving uses tapered directional relaxation, thigh-only lift on the
+    // first two rings, and the waist-to-hip homotopy pivot.
+    const TaperedSegment *taperedSegments = nullptr;
+    std::size_t taperedSegmentCount = 0;
+    TaperedLiftCache *liftCache = nullptr;
+    BellWaistFrame waistFrame;
+    double rowDistance = 0.0;
 };
 
 struct BellDirectField
@@ -192,6 +212,10 @@ public:
   static void relaxRowFaded(MPointArray &points, const PreparedBellRing &ring, double collision,
                             bool capAtRingOrigin, const BellRowTopology &topology,
                             const std::vector<double> &componentWeights, const std::vector<MVector> &directions);
+  static void relaxRowTaperedFaded(MPointArray &points, const TaperedSegment &segment, double collision,
+                                   bool capAtRingOrigin, const BellRowTopology &topology,
+                                   const std::vector<double> &componentWeights,
+                                   const std::vector<MVector> &directions);
   static std::vector<MVector> rowDirections(const MPointArray &points, const MPointArray &base);
   static MStatus deformPoints(const BellRowInputs &inputs, const MPointArray &baseRow,
                               const BellRowTopology &topology,
