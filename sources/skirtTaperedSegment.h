@@ -38,12 +38,9 @@ struct TaperedSegment
 struct TaperedLiftCache
 {
     std::array<std::vector<MVector>, 2> ownLift;
-    std::array<std::vector<MVector>, 4> ownLiftDirs;
-    std::array<bool, 4> ownLiftDirsValid = {false, false, false, false};
 
     void reset(unsigned int count)
     {
-        ownLiftDirsValid = {false, false, false, false};
         for (auto &lift : ownLift)
             lift.assign(count, MVector(0.0, 0.0, 0.0));
     }
@@ -64,36 +61,12 @@ struct TaperedLiftCache
                 b.cartesianize();
             dest[i] = p - b;
         }
-        ownLiftDirsValid[ringIndex] = false;
-        ownLiftDirsValid[ringIndex + 2] = false;
     }
 
-    const std::vector<MVector> &directions(const MPointArray &baseRow, const TaperedSegment &seg, size_t segIndex)
+    const std::vector<MVector> &directions(const MPointArray & /*baseRow*/, const TaperedSegment & /*seg*/,
+                                           size_t segIndex) const
     {
-        if (!ownLiftDirsValid[segIndex])
-        {
-            const auto &ownLiftForSide = ownLift[segIndex % 2];
-            const double radius = (std::max)(seg.distalWidth, 1e-5);
-            auto &dirs = ownLiftDirs[segIndex];
-            dirs.resize(baseRow.length());
-            for (unsigned int u = 0; u < baseRow.length(); ++u)
-            {
-                const MVector own = u < ownLiftForSide.size() ? ownLiftForSide[u] : MVector(0.0, 0.0, 0.0);
-                const MVector perpendicular = own - seg.axis * (own * seg.axis);
-                const MVector offset = baseRow[u] - seg.origin;
-                const MVector radial = offset - seg.axis * (offset * seg.axis);
-                const double length = perpendicular.length();
-                const double ratio = (std::min)(1.0, (std::max)(0.0, length / (0.5 * radius)));
-                const double weight = (ratio * ratio) * (3.0 - 2.0 * ratio);
-                const MVector rest = radial.length() > 1e-5 ? radial.normal() * radius : MVector(0.0, 0.0, 0.0);
-                dirs[u] = perpendicular + rest * (1.0 - weight);
-                if (length > 1e-5 && radial.length() > 1e-5 &&
-                    dirs[u].length() < 0.25 * (std::min)(length, radius))
-                    dirs[u] = weight >= 0.5 ? perpendicular : rest;
-            }
-            ownLiftDirsValid[segIndex] = true;
-        }
-        return ownLiftDirs[segIndex];
+        return ownLift[segIndex % 2];
     }
 };
 

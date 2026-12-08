@@ -570,6 +570,7 @@ struct SkirtRow
     MMatrix matrix;
     std::vector<PreparedBellRing> normalRings;
     std::vector<std::vector<double>> relaxWeights;
+    std::vector<double> contactAlphas;
     BellRowCorrespondence upCorrespondence;
     BellRowCorrespondence downCorrespondence;
     BellRowCorrespondence aboveCorrespondence;
@@ -1811,8 +1812,8 @@ MStatus SkirtBellCollider::compute(const MPlug &plug, MDataBlock &dataBlock)
     waistFrame.x = X;
     waistFrame.z = Z;
     waistFrame.dirY = dir_y;
-    waistFrame.radiusX = bellScale.x * waistRampScale;
-    waistFrame.radiusZ = bellScale.z * waistRampScale;
+    waistFrame.radiusX = std::abs(bellScale.x * waistRampScale);
+    waistFrame.radiusZ = std::abs(bellScale.z * waistRampScale);
     waistFrame.kneeDistance = d_knee;
     const auto smoothstep01 = [](double x) {
         const double t = (std::min)(1.0, (std::max)(0.0, x));
@@ -1867,12 +1868,11 @@ MStatus SkirtBellCollider::compute(const MPlug &plug, MDataBlock &dataBlock)
         };
         for (int side = 0; side < 2; ++side)
         {
-            const MPoint hip = taxis(legJoints[side][0]);
             const MPoint knee = taxis(legJoints[side][1]);
             const MPoint heel = taxis(legJoints[side][2]);
-            const double below = hasCalves ? smoothstep01((distance - d_knee) / (std::max)(0.5 * L_calf, 1e-5)) : 0.0;
+            const double below = hasCalves ? smoothstep01((distance - d_hip) / (std::max)(L_thigh, 1e-5)) : 0.0;
             const MPoint target = knee + (heel - knee) * below;
-            const MVector scale(ringScale.x, (target - hip).length() * ringScale.y, ringScale.z);
+            const MVector scale(ringScale.x, (L_thigh + below * L_calf) * ringScale.y, ringScale.z);
             const MMatrix liftMatrix = createRingMatrix(legJoints[side][0], scale, legAxes[side], &target);
             row.normalRings.push_back(prepare(liftMatrix, SkirtLegProfile::Ring::Knee));
         }
@@ -1941,13 +1941,9 @@ MStatus SkirtBellCollider::compute(const MPlug &plug, MDataBlock &dataBlock)
             }
         }
     const auto relaxSolvedRow = [&](SkirtRow &row) {
-        const std::vector<double> none;
-        for (size_t i = 0; i < taperedSegments.size(); ++i)
-        {
-            const auto &dirs = row.liftCache.directions(row.base, taperedSegments[i], i);
-            BellColliderSolver::relaxRowTaperedFaded(row.points, taperedSegments[i], 1.0, true, row.topology,
-                                                     i < row.relaxWeights.size() ? row.relaxWeights[i] : none, dirs);
-        }
+        BellColliderSolver::relaxRowTaperedSymmetric(row.points, taperedSegments.data(), taperedSegments.size(), 1.0,
+                                                     true, row.topology, row.relaxWeights, row.contactAlphas,
+                                                     &row.liftCache, row.base, true, nullptr);
     };
     const auto suspendRow = [&](SkirtRow &row, const SkirtRow *anchorRow, const SkirtRow *aboveRow) -> MStatus {
         const MStatus status = BellColliderSolver::projectSuspendedRow(
@@ -1970,16 +1966,27 @@ MStatus SkirtBellCollider::compute(const MPlug &plug, MDataBlock &dataBlock)
         if (row.height.physical == 0)
         {
             const int count = static_cast<int>(row.points.length());
-            relaxSolvedRow(row);
-            std::vector<MVector> displacements(count);
-            for (int i = 0; i < count; ++i)
-                displacements[i] = row.points[i] - row.base[i];
-            stat = BellColliderSolver::smoothDisplacements(displacements, smoothness, row.topology);
-            if (!stat)
-                return skirtError(thisMObject(), 9, "waist row topology failed smoothing.");
-            for (int i = 0; i < count; ++i)
-                row.points[i] = row.base[i] + displacements[i];
-            relaxSolvedRow(row);
+            const std::vector<std::vector<double>> noWeights;
+            const std::vector<double> noAlphas;
+            const std::vector<MVector> zeroDirs(count, MVector(0.0, 0.0, 0.0));
+            BellColliderSolver::relaxRowTaperedSymmetric(row.points, taperedSegments.data(), taperedSegments.size(),
+                                                         1.0, true, row.topology, noWeights, noAlphas, nullptr,
+                                                         row.base, false, &zeroDirs);
+            if (smoothness > 0.0f)
+            {
+                std::vector<MVector> displacements(count);
+                for (int i = 0; i < count; ++i)
+                    displacements[i] = row.points[i] - row.base[i];
+                stat = BellColliderSolver::smoothDisplacements(displacements, smoothness, row.topology);
+                if (!stat)
+                    return skirtError(thisMObject(), 9, "waist row topology failed smoothing.");
+                for (int i = 0; i < count; ++i)
+                    row.points[i] = row.base[i] + displacements[i];
+                const std::vector<MVector> waistDirs = BellColliderSolver::rowDirections(row.points, row.base);
+                BellColliderSolver::relaxRowTaperedSymmetric(row.points, taperedSegments.data(), taperedSegments.size(),
+                                                             1.0, true, row.topology, noWeights, noAlphas, nullptr,
+                                                             row.base, false, &waistDirs);
+            }
             continue;
         }
         BellRowInputs input;
@@ -2003,6 +2010,7 @@ MStatus SkirtBellCollider::compute(const MPlug &plug, MDataBlock &dataBlock)
         if (!stat)
             return skirtError(thisMObject(), 9, "row solve failed for a material component.");
         row.relaxWeights = solution.componentWeights;
+        row.contactAlphas = solution.contactAlphas;
         row.points = solution.points;
         row.direct = solution.directField;
         BellColliderSolver::roundMeshPoints(row.points);

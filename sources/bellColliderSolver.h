@@ -163,6 +163,8 @@ struct BellRowOutputs
     BellDirectField directField;
     // One weight per component for each input ring, in ring order.
     std::vector<std::vector<double>> componentWeights;
+    // Per-ring contact lift amplitude in ring order.
+    std::vector<double> contactAlphas;
 };
 class BellColliderSolver
 {
@@ -215,13 +217,20 @@ public:
   static void relaxRowTaperedFaded(MPointArray &points, const TaperedSegment &segment, double collision,
                                    bool capAtRingOrigin, const BellRowTopology &topology,
                                    const std::vector<double> &componentWeights,
-                                   const std::vector<MVector> &directions);
+                                   const std::vector<MVector> &directions, double contactAlpha = 1.0);
+  static void relaxRowTaperedSymmetric(MPointArray &points, const TaperedSegment *segments, std::size_t segmentCount,
+                                       double collision, bool capAtRingOrigin, const BellRowTopology &topology,
+                                       const std::vector<std::vector<double>> &componentWeights,
+                                       const std::vector<double> &contactAlphas, TaperedLiftCache *liftCache,
+                                       const MPointArray &baseRow, bool proximalBand = true,
+                                       const std::vector<MVector> *overrideDirections = nullptr);
   static std::vector<MVector> rowDirections(const MPointArray &points, const MPointArray &base);
   static MStatus deformPoints(const BellRowInputs &inputs, const MPointArray &baseRow,
                               const BellRowTopology &topology,
                               const std::vector<std::vector<unsigned int>> &ringSeeds,
                               std::vector<MPointArray> &ringPoints,
-                              std::vector<std::vector<double>> *componentWeights = nullptr);
+                              std::vector<std::vector<double>> *componentWeights = nullptr,
+                              std::vector<double> *contactAlphas = nullptr);
   static MPointArray makeBellPoints(const MMatrix &matrix, unsigned int axis, int numSides, double height = 1,
                                     double bottomRadius = 1, double topRadius = 1);
   static MPointArray makeBellPoints(const MMatrix &matrix, unsigned int axis, const BellCircleTable &circle,
