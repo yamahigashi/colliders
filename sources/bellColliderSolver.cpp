@@ -1186,7 +1186,6 @@ MStatus BellColliderSolver::deformPoints(const BellRowInputs &inputs, const MPoi
             rotationMatrixFn.rotateBy(quat, MSpace::kTransform);
             const MMatrix rotateMatrix = rotationMatrixFn.asMatrix();
             const Plane upperBellPlane(bell_translate + bellAxis, bellNormal);
-            const MPoint rowPivot = upperBellPlane.projectPoint(ring_translate);
             const MPoint ring_translate_proj_bell = ring_translate_proj * bellMatrixInverse;
             const MVector ringDirection_proj_bell = (ringDirection_proj * bellMatrixInverse).normal();
             const MPointArray bellHits = findSphereLineIntersection(
@@ -1220,9 +1219,9 @@ MStatus BellColliderSolver::deformPoints(const BellRowInputs &inputs, const MPoi
                     MPoint rp;
                     if (useTapered)
                     {
-                        const double gamma = liftSmoothstep((rawCos + 0.15) / 0.40);
-                        const MPoint pivBaseI = rowPivot * (1.0 - gamma) + contact.pivBase * gamma;
-                        const MPoint pivActI = rowPivot * (1.0 - gamma) + pivAct * gamma;
+                        const double gamma = liftSmoothstep(0.5 * (1.0 + rawCos));
+                        const MPoint pivBaseI = ring_translate * (1.0 - gamma) + contact.pivBase * gamma;
+                        const MPoint pivActI = ring_translate * (1.0 - gamma) + pivAct * gamma;
                         rp = pivActI + (points[i] - pivBaseI) * quatMatrix;
                     }
                     else
@@ -1395,7 +1394,7 @@ void BellColliderSolver::relaxRowTaperedFaded(MPointArray &points, const Tapered
                                               const std::vector<double> &componentWeights,
                                               const std::vector<MVector> &directions, double contactAlpha)
 {
-    const double chordGate = liftSmoothstep(contactAlpha / 0.10);
+    const double chordGate = (std::min)(1.0, (std::max)(0.0, contactAlpha));
     bool partial = false;
     if (chordGate > 0.0)
         for (double weight : componentWeights)
