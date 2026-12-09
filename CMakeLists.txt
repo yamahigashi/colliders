@@ -21,6 +21,7 @@ set(sources
   sources/skirtBellCollider.h
   sources/skirtRingFrames.h
   sources/skirtLegProfile.h
+  sources/skirtTaperedSegment.h
   sources/skirtCollideDeformer.cpp
   sources/skirtCollideDeformer.h
   sources/skirtWaveDeformer.cpp
